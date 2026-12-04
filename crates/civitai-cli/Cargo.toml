@@ -1,0 +1,15 @@
+[package]
+name = "civitai-cli"
+description = "Command-line tool for downloading and cataloging Civitai models."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "civitai"
+path = "src/main.rs"
+
+[dependencies]
+civitai-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rpassword.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "civitai-core"
+description = "Civitai API client, downloader, and metadata catalog for ComfyUI model directories."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+html-escape.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+walkdir.workspace = true

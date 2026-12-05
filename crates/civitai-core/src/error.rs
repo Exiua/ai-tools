@@ -29,6 +29,9 @@ pub enum Error {
     #[error("No model file matches the requested download options.")]
     NoMatchingFile,
 
+    #[error("File {file_id} is not part of model version {version_id}.")]
+    FileNotInVersion { file_id: u64, version_id: u64 },
+
     #[error("Unexpected download URL host; refusing to send API credentials.")]
     UntrustedDownloadUrl,
 

@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::constants::{BASEMODEL_SUBDIR_BUCKETS, model_type_directory};
+use crate::constants::{
+    BASEMODEL_SUBDIR_BUCKETS, MAIN_FILE_TYPES, file_type_directory, model_type_directory,
+};
 use crate::error::Result;
 use crate::utils::safe_name;
 
@@ -27,15 +29,30 @@ pub fn directory_bucket_for_model_type(model_type: Option<&str>) -> Result<Strin
     }
 }
 
-/// Resolve (and create) the directory a model should be stored in under `root`.
+/// Bucket for one file of a model: main weights follow the model type, components (VAE, text
+/// encoder, ...) follow their own file type.
+pub fn directory_bucket_for_file(model_type: Option<&str>, file_type: &str) -> Result<String> {
+    let file_type = file_type.to_lowercase();
+    if MAIN_FILE_TYPES.contains(&file_type.as_str()) {
+        return directory_bucket_for_model_type(model_type);
+    }
+    match file_type_directory(&file_type) {
+        Some(bucket) => Ok(bucket.to_owned()),
+        None => Ok(format!(
+            "other/{}",
+            safe_name(&normalized_model_type(Some(&file_type)))?
+        )),
+    }
+}
+
+/// Resolve (and create) the directory for `bucket` under `root`.
 pub fn destination_directory(
     root: &Path,
-    model_type: Option<&str>,
+    bucket: &str,
     base_model: Option<&str>,
 ) -> Result<PathBuf> {
-    let bucket = directory_bucket_for_model_type(model_type)?;
-    let mut directory = root.join(&bucket);
-    if BASEMODEL_SUBDIR_BUCKETS.contains(&bucket.as_str()) {
+    let mut directory = root.join(bucket);
+    if BASEMODEL_SUBDIR_BUCKETS.contains(&bucket) {
         directory.push(safe_name(base_model.unwrap_or("Unknown"))?);
     }
     fs::create_dir_all(&directory)?;
@@ -85,6 +102,18 @@ mod tests {
             directory_bucket_for_model_type(None).unwrap(),
             "other/UNKNOWN"
         );
+    }
+
+    #[test]
+    fn file_buckets() {
+        let bucket = |file_type| directory_bucket_for_file(Some("Checkpoint"), file_type).unwrap();
+        assert_eq!(bucket("Model"), "checkpoints");
+        assert_eq!(bucket("Diffusion Model"), "diffusion_models");
+        assert_eq!(bucket("VAE"), "vae");
+        assert_eq!(bucket("Text Encoder"), "text_encoders");
+        assert_eq!(bucket("CLIPVision"), "clip_vision");
+        assert_eq!(bucket("Enhancement LoRA"), "loras");
+        assert_eq!(bucket("Training Data"), "other/TRAININGDATA");
     }
 
     #[test]

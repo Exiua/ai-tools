@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use civitai_core::constants::DEFAULT_ROOT;
 use civitai_core::utils::is_all_digits;
 use civitai_core::{
-    CivitaiClient, Event, InputKind, Model, Selectors, lookup, parse_input, save_item,
+    CivitaiClient, DownloadRequest, Event, FileOutcome, FileRole, InputKind, Model, ModelFile,
+    PlannedFile, lookup, parse_input, precision_of, save_version,
 };
 use clap::{Parser, Subcommand};
 
@@ -39,6 +40,35 @@ enum Command {
         /// Download every version of a model-page URL without a version ID
         #[arg(long)]
         all_versions: bool,
+
+        /// Also download this file by ID (repeatable; see `files`). Without a download URL,
+        /// only the listed files are downloaded
+        #[arg(
+            short,
+            long = "file",
+            value_name = "ID",
+            conflicts_with = "all_versions"
+        )]
+        files: Vec<u64>,
+
+        /// Also download the VAE, text encoder, and CLIP vision files the version ships,
+        /// one per component, matching the main file's precision
+        #[arg(short, long)]
+        components: bool,
+
+        /// Preferred precision (e.g. fp16, bf16, fp8, int8). Required for an automatically
+        /// picked main file; a preference for components
+        #[arg(long, value_name = "PRECISION")]
+        fp: Option<String>,
+
+        /// Show which files would be downloaded without downloading anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
+    /// List the files of a model version (ID, type, precision, size)
+    Files {
+        /// Version ID, version URL, or API download URL
+        version: String,
     },
     /// Look up saved metadata offline
     Info { query: String },
@@ -54,13 +84,28 @@ fn main() -> Result<ExitCode> {
         Command::Download {
             inputs,
             all_versions,
+            files,
+            components,
+            fp,
+            dry_run,
         } => {
             let client = connect()?;
+            let options = DownloadRequest {
+                file_ids: files.clone(),
+                components: *components,
+                precision: fp.clone(),
+                dry_run: *dry_run,
+                ..Default::default()
+            };
             let mut failed = false;
             for raw in inputs {
-                failed |= report(download(&client, &cli.root, raw, *all_versions));
+                failed |= report(download(&client, &cli.root, raw, *all_versions, &options));
             }
             failed
+        }
+        Command::Files { version } => {
+            let client = connect()?;
+            report(list_files(&client, version))
         }
         Command::Versions { model } => {
             let client = connect()?;
@@ -85,10 +130,22 @@ fn with_implicit_download(mut args: Vec<OsString>) -> Vec<OsString> {
             _ => break,
         }
     }
-    if let Some(first) = args.get(index).and_then(|a| a.to_str())
-        && !first.starts_with('-')
-        && (is_all_digits(first) || first.contains("civitai."))
-    {
+    // Download flags may come before the input (`civitai -c <url>`), so look past them.
+    let mut rest = args[index.min(args.len())..].iter().map(|a| a.to_str());
+    let mut first_positional = None;
+    while let Some(arg) = rest.next() {
+        match arg {
+            Some("--root" | "--fp" | "-f" | "--file") => {
+                rest.next();
+            }
+            Some(arg) if arg.starts_with('-') => {}
+            arg => {
+                first_positional = arg;
+                break;
+            }
+        }
+    }
+    if first_positional.is_some_and(|arg| is_all_digits(arg) || arg.contains("civitai.")) {
         args.insert(index, "download".into());
     }
     args
@@ -151,20 +208,46 @@ fn versions(client: &CivitaiClient, raw: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn download(client: &CivitaiClient, root: &Path, raw: &str, all_versions: bool) -> Result<bool> {
+fn list_files(client: &CivitaiClient, raw: &str) -> Result<bool> {
+    let parsed = parse_input(raw)?;
+    if parsed.kind == InputKind::Model {
+        anyhow::bail!("`files` needs a version; run `versions` to list them");
+    }
+    let version = client.get_model_version(parsed.identifier)?;
+    println!("ID\tTYPE\tPRECISION\tSIZE\tPRIMARY\tNAME");
+    for file in &version.files {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            file.id.map_or_else(|| "?".to_owned(), |id| id.to_string()),
+            file.file_type(),
+            precision_of(file).unwrap_or_else(|| "-".to_owned()),
+            format_size(file),
+            if file.is_primary() { "*" } else { "" },
+            file.name.as_deref().unwrap_or("Unknown"),
+        );
+    }
+    Ok(false)
+}
+
+fn download(
+    client: &CivitaiClient,
+    root: &Path,
+    raw: &str,
+    all_versions: bool,
+    options: &DownloadRequest,
+) -> Result<bool> {
     let parsed = parse_input(raw)?;
     let mut progress = ProgressPrinter::default();
 
     if parsed.kind == InputKind::Version {
-        save_item(
-            client,
-            root,
-            parsed.identifier,
-            None,
-            &parsed.selectors,
-            &mut |e| progress.handle(e),
-        )?;
-        return Ok(false);
+        let request = DownloadRequest {
+            selectors: parsed.selectors,
+            ..options.clone()
+        };
+        let outcomes = save_version(client, root, parsed.identifier, None, &request, &mut |e| {
+            progress.handle(e)
+        })?;
+        return Ok(report_outcomes(None, outcomes));
     }
 
     let model = client.get_model(parsed.identifier)?;
@@ -176,24 +259,77 @@ fn download(client: &CivitaiClient, root: &Path, raw: &str, all_versions: bool) 
 
     let mut failed = false;
     for entry in &model.model_versions {
-        let result = save_item(
-            client,
-            root,
-            entry.id,
-            Some(&model),
-            &Selectors::new(),
-            &mut |e| progress.handle(e),
-        );
-        if let Err(err) = result {
-            eprintln!(
-                "Version {} failed: {:#}",
-                entry.id,
-                anyhow::Error::from(err)
-            );
+        let result = save_version(client, root, entry.id, Some(&model), options, &mut |e| {
+            progress.handle(e)
+        });
+        failed |= match result {
+            Ok(outcomes) => report_outcomes(Some(entry.id), outcomes),
+            Err(err) => {
+                eprintln!(
+                    "Version {} failed: {:#}",
+                    entry.id,
+                    anyhow::Error::from(err)
+                );
+                true
+            }
+        };
+    }
+    Ok(failed)
+}
+
+/// Print per-file failures. Returns whether any file failed.
+fn report_outcomes(version_id: Option<u64>, outcomes: Vec<FileOutcome>) -> bool {
+    let mut failed = false;
+    for outcome in outcomes {
+        if let Err(err) = outcome.result {
+            let version = version_id
+                .map(|id| format!("Version {id}, "))
+                .unwrap_or_default();
+            let name = outcome.file_name.as_deref().unwrap_or("file");
+            eprintln!("Error: {version}{name}: {:#}", anyhow::Error::from(err));
             failed = true;
         }
     }
-    Ok(failed)
+    failed
+}
+
+fn format_size(file: &ModelFile) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    match file.size_bytes() {
+        Some(bytes) if bytes as f64 >= GIB => format!("{:.1} GiB", bytes as f64 / GIB),
+        Some(bytes) => format!("{:.1} MiB", bytes as f64 / MIB),
+        None => "?".to_owned(),
+    }
+}
+
+fn print_plan(version_name: &str, files: &[PlannedFile<'_>], dry_run: bool) {
+    let total: u64 = files.iter().filter_map(|p| p.file.size_bytes()).sum();
+    let heading = if dry_run {
+        "Would download"
+    } else {
+        "Downloading"
+    };
+    println!(
+        "\n{heading} {} file(s) from {version_name} ({:.1} GiB):",
+        files.len(),
+        total as f64 / (1u64 << 30) as f64
+    );
+    for planned in files {
+        let role = match planned.role {
+            FileRole::Main => "main",
+            FileRole::Requested => "requested",
+            FileRole::Component => "component",
+        };
+        let file = planned.file;
+        println!(
+            "  {role:<10} {:>9}  {:<16} {:<6} {:>10}  {}",
+            file.id.map_or_else(|| "?".to_owned(), |id| id.to_string()),
+            file.file_type(),
+            precision_of(file).unwrap_or_else(|| "-".to_owned()),
+            format_size(file),
+            file.name.as_deref().unwrap_or("Unknown"),
+        );
+    }
 }
 
 /// Renders download events to stdout, throttling the progress line.
@@ -226,15 +362,26 @@ impl ProgressPrinter {
 
     fn handle(&mut self, event: Event<'_>) {
         match event {
+            Event::Plan {
+                version,
+                files,
+                dry_run,
+            } => {
+                if dry_run || files.len() > 1 {
+                    print_plan(version.name.as_deref().unwrap_or("Unknown"), files, dry_run);
+                }
+            }
             Event::Item {
                 model,
                 version,
+                file,
                 path,
             } => println!(
-                "\n{} / {} [{} | {}]\n{}",
+                "\n{} / {} [{} | {} | {}]\n{}",
                 model.name.as_deref().unwrap_or("Unknown"),
                 version.name.as_deref().unwrap_or("Unknown"),
                 model.model_type.as_deref().unwrap_or("Unknown"),
+                file.file_type(),
                 version.base_model.as_deref().unwrap_or("Unknown"),
                 path.display(),
             ),

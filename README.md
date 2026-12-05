@@ -28,6 +28,25 @@ A bare version ID or Civitai URL implies `download` (`civitai 3479492`). Use `--
 change the models directory (default `/mnt/comfyui`). The API key is read from `CIVITAI_TOKEN`,
 or prompted for if unset (leave blank for public access).
 
-Files are routed into ComfyUI folders by model type (`loras/<base model>/`, `checkpoints/...`,
-`embeddings/...`, etc.), with a `.civitai.json` metadata file and a human-readable `.txt` summary
-next to each model.
+### Split models and components
+
+Some versions ship the diffusion model, VAE(s), and text encoder as separate files.
+
+```bash
+civitai files 3216500                                        # list file IDs, types, precision, size
+civitai -c -n "https://civitai.com/api/download/models/3216500?fileId=3085784"   # dry run
+civitai -c "https://civitai.com/api/download/models/3216500?fileId=3085784"      # main + components
+civitai -c --fp int8 3216500                                 # pick the int8 variants
+civitai -f 3098344 -f 3085494 3216500                        # exact files by ID
+```
+
+`--components` (`-c`) adds one file per distinct VAE / text encoder / CLIP vision component,
+matching the main file's precision (or `--fp`). Files that differ only by precision are treated
+as alternatives; differently named ones (e.g. a video VAE and an audio VAE) are all included.
+Always check the plan with `--dry-run` (`-n`) first. Enhancement LoRAs, configs, and other extras
+are never picked automatically; add them with `--file`.
+
+Main files are routed into ComfyUI folders by model type (`loras/<base model>/`, `checkpoints/...`,
+`embeddings/...`, etc.); other files by file type (`diffusion_models/`, `vae/`, `text_encoders/`,
+`clip_vision/`, ...). Every downloaded file gets a `.civitai.json` metadata file and a
+human-readable `.txt` summary next to it.

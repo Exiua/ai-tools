@@ -137,6 +137,8 @@ pub struct ModelFile {
     #[serde(rename = "type")]
     pub file_type: Option<String>,
     pub download_url: Option<String>,
+    #[serde(rename = "sizeKB")]
+    pub size_kb: Option<f64>,
     pub primary: Option<bool>,
     pub hashes: Option<Value>,
     pub metadata: Option<Map<String, Value>>,
@@ -150,6 +152,15 @@ impl ModelFile {
     /// The file type, defaulting to `Model` when Civitai omits it.
     pub fn file_type(&self) -> &str {
         self.file_type.as_deref().unwrap_or("Model")
+    }
+
+    /// A metadata value such as `fp` or `format`, as a string.
+    pub fn metadata_str(&self, key: &str) -> Option<&str> {
+        self.metadata.as_ref()?.get(key)?.as_str()
+    }
+
+    pub fn size_bytes(&self) -> Option<u64> {
+        self.size_kb.map(|kb| (kb * 1024.0) as u64)
     }
 
     pub fn sha256(&self) -> Option<&str> {

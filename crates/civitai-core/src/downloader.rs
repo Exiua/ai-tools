@@ -9,23 +9,22 @@ use regex::Regex;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, RANGE,
 };
-use serde_json::Value;
 use url::Url;
 
 use crate::api::{CivitaiClient, Model, ModelFile, ModelVersion};
-use crate::constants::is_allowed_host;
+use crate::constants::{MAIN_FILE_TYPES, is_allowed_host};
 use crate::error::{Error, Result};
 use crate::lookup::read_metadata;
 use crate::metadata::Metadata;
-use crate::parsing::{Selectors, query_value};
-use crate::storage::{destination_directory, destination_stem, normalized_model_type};
+use crate::selection::{
+    DownloadRequest, EMBEDDING_TYPES, FileRole, PlannedFile, is_embedding_file_type, plan_files,
+};
+use crate::storage::{
+    destination_directory, destination_stem, directory_bucket_for_file, normalized_model_type,
+};
 use crate::utils::{
     append_to_name, atomic_write_json, atomic_write_text, dotted_extension, sha256_matches,
 };
-
-const EMBEDDING_EXTENSIONS: &[&str] = &[".safetensors", ".pt", ".bin", ".ckpt", ".pth"];
-const EMBEDDING_TYPES: &[&str] = &["TEXTUALINVERSION", "EMBEDDING"];
-const EMBEDDING_FILE_TYPES: &[&str] = &["negative", "embedding", "textualinversion"];
 
 const MAX_ATTEMPTS: u32 = 3;
 const CHUNK_SIZE: usize = 1024 * 1024;
@@ -36,10 +35,17 @@ static CONTENT_RANGE_RE: LazyLock<Regex> =
 /// Progress notifications emitted while saving an item, for the frontend to render.
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// About to save `version` of `model` to `path`.
+    /// The files that will be downloaded for `version`.
+    Plan {
+        version: &'a ModelVersion,
+        files: &'a [PlannedFile<'a>],
+        dry_run: bool,
+    },
+    /// About to save `file` of `version` to `path`.
     Item {
         model: &'a Model,
         version: &'a ModelVersion,
+        file: &'a ModelFile,
         path: &'a Path,
     },
     /// The model file is already present (and verified, if a hash is known).
@@ -61,91 +67,6 @@ pub enum Event<'a> {
     Saved {
         metadata: &'a Metadata,
     },
-}
-
-fn is_embedding_extension(name: Option<&str>) -> bool {
-    dotted_extension(name.unwrap_or_default())
-        .is_some_and(|ext| EMBEDDING_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
-}
-
-fn is_embedding_file_type(file: &ModelFile) -> bool {
-    EMBEDDING_FILE_TYPES.contains(&file.file_type().to_lowercase().as_str())
-}
-
-fn value_as_string(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        other => Some(other.to_string()),
-    }
-}
-
-fn file_matches_selectors(file: &ModelFile, selectors: &Selectors) -> bool {
-    let download_url = file
-        .download_url
-        .as_deref()
-        .and_then(|u| Url::parse(u).ok());
-    selectors.iter().all(|(key, wanted)| {
-        let actual = match key.as_str() {
-            "fileId" => file.id.map(|id| id.to_string()),
-            "type" => file.file_type.clone(),
-            _ => file
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get(key))
-                .and_then(value_as_string),
-        };
-        let actual = actual.or_else(|| download_url.as_ref().and_then(|u| query_value(u, key)));
-        actual.is_some_and(|actual| actual.to_lowercase() == wanted.to_lowercase())
-    })
-}
-
-/// Pick the file to download from a version, honouring download-URL selectors.
-pub fn choose_file<'v>(
-    version: &'v ModelVersion,
-    selectors: &Selectors,
-    model_type: Option<&str>,
-) -> Result<&'v ModelFile> {
-    let standalone_embedding =
-        EMBEDDING_TYPES.contains(&normalized_model_type(model_type).as_str());
-    let explicit_selection = selectors.contains_key("fileId") || selectors.contains_key("type");
-
-    let files: Vec<&ModelFile> = version
-        .files
-        .iter()
-        .filter(|file| {
-            let kind = file.file_type().to_lowercase();
-            let embedding_ext = is_embedding_extension(file.name.as_deref());
-            if standalone_embedding {
-                (kind == "model" || is_embedding_file_type(file)) && embedding_ext
-            } else if kind == "model" || kind == "pruned model" {
-                true
-            } else {
-                explicit_selection && is_embedding_file_type(file) && embedding_ext
-            }
-        })
-        .filter(|file| file_matches_selectors(file, selectors))
-        .collect();
-
-    let preferred: Vec<&ModelFile> = files
-        .iter()
-        .copied()
-        .filter(|f| {
-            f.name
-                .as_deref()
-                .is_some_and(|n| n.to_lowercase().ends_with(".safetensors"))
-        })
-        .collect();
-    let pool = if preferred.is_empty() {
-        &files
-    } else {
-        &preferred
-    };
-    pool.iter()
-        .find(|f| f.is_primary())
-        .or_else(|| pool.first())
-        .copied()
-        .ok_or(Error::NoMatchingFile)
 }
 
 fn validate_download_url(url: &str) -> Result<()> {
@@ -346,18 +267,28 @@ fn validated_embedding_filename(file: &ModelFile) -> Result<&str> {
     }
 }
 
-/// Download one model version into `root` and write its `.civitai.json` and `.txt` sidecars.
+/// Result of saving one planned file.
+#[derive(Debug)]
+pub struct FileOutcome {
+    pub file_id: Option<u64>,
+    pub file_name: Option<String>,
+    pub result: Result<PathBuf>,
+}
+
+/// Download the files of one model version selected by `request` into `root`, writing
+/// `.civitai.json` and `.txt` sidecars next to each.
 ///
 /// `model` may be passed when the caller already fetched it (e.g. when saving every version of a
-/// model). Returns the path of the saved model file.
-pub fn save_item(
+/// model). Fails as a whole only if the version can't be fetched or no file matches; each planned
+/// file then succeeds or fails on its own.
+pub fn save_version(
     client: &CivitaiClient,
     root: &Path,
     version_id: u64,
     model: Option<&Model>,
-    selectors: &Selectors,
+    request: &DownloadRequest,
     on_event: &mut dyn FnMut(Event<'_>),
-) -> Result<PathBuf> {
+) -> Result<Vec<FileOutcome>> {
     let version = client.get_model_version(version_id)?;
     let fetched;
     let model = match model {
@@ -367,16 +298,60 @@ pub fn save_item(
             &fetched
         }
     };
-    let file = choose_file(&version, selectors, model.model_type.as_deref())?;
-    let is_embedding = EMBEDDING_TYPES
-        .contains(&normalized_model_type(model.model_type.as_deref()).as_str())
-        || is_embedding_file_type(file);
-    let routing_type = if is_embedding {
-        Some("TextualInversion")
+    let plan = plan_files(&version, model.model_type.as_deref(), request)?;
+    on_event(Event::Plan {
+        version: &version,
+        files: &plan,
+        dry_run: request.dry_run,
+    });
+    if request.dry_run {
+        return Ok(Vec::new());
+    }
+
+    Ok(plan
+        .iter()
+        .map(|planned| {
+            // Anything other than the default pick is named and fetched by its file ID.
+            let by_file_id = planned.role != FileRole::Main || !request.selectors.is_empty();
+            FileOutcome {
+                file_id: planned.file.id,
+                file_name: planned.file.name.clone(),
+                result: save_file(
+                    client,
+                    root,
+                    model,
+                    &version,
+                    planned.file,
+                    by_file_id,
+                    on_event,
+                ),
+            }
+        })
+        .collect())
+}
+
+/// Download one file of a version and write its sidecars. Returns the saved file's path.
+fn save_file(
+    client: &CivitaiClient,
+    root: &Path,
+    model: &Model,
+    version: &ModelVersion,
+    file: &ModelFile,
+    by_file_id: bool,
+    on_event: &mut dyn FnMut(Event<'_>),
+) -> Result<PathBuf> {
+    let version_id = version.id;
+    let file_type = file.file_type().to_lowercase();
+    let embedding_model =
+        EMBEDDING_TYPES.contains(&normalized_model_type(model.model_type.as_deref()).as_str());
+    let is_embedding = is_embedding_file_type(file)
+        || (embedding_model && MAIN_FILE_TYPES.contains(&file_type.as_str()));
+    let bucket = if is_embedding {
+        directory_bucket_for_file(Some("TextualInversion"), "model")?
     } else {
-        model.model_type.as_deref()
+        directory_bucket_for_file(model.model_type.as_deref(), &file_type)?
     };
-    let directory = destination_directory(root, routing_type, version.base_model.as_deref())?;
+    let directory = destination_directory(root, &bucket, version.base_model.as_deref())?;
 
     let (model_path, stem) = if is_embedding {
         let filename = validated_embedding_filename(file)?;
@@ -384,10 +359,9 @@ pub fn save_item(
         (directory.join(filename), directory.join(stem))
     } else {
         let name = file.name.as_deref().ok_or(Error::MissingField("name"))?;
-        let file_id = if selectors.is_empty() { None } else { file.id };
+        let file_id = if by_file_id { file.id } else { None };
         let stem = destination_stem(&directory, name, version_id, file_id)?;
-        let suffix = dotted_extension(file.name.as_deref().unwrap_or("download.bin"))
-            .unwrap_or_else(|| ".bin".to_owned());
+        let suffix = dotted_extension(name).unwrap_or_else(|| ".bin".to_owned());
         (append_to_name(&stem, suffix), stem)
     };
     let saved_filename = model_path
@@ -425,7 +399,8 @@ pub fn save_item(
 
     on_event(Event::Item {
         model,
-        version: &version,
+        version,
+        file,
         path: &model_path,
     });
 
@@ -443,22 +418,20 @@ pub fn save_item(
             .or(version.download_url.as_deref())
             .ok_or(Error::MissingField("downloadUrl"))?;
         let url = match file.id {
-            Some(file_id) if selectors.contains_key("fileId") && file_id != 0 => {
-                with_file_id(url, file_id)?
-            }
+            Some(file_id) if by_file_id && file_id != 0 => with_file_id(url, file_id)?,
             _ => url.to_owned(),
         };
         if is_embedding && !metadata_path.exists() {
             // Claim the filename up front so a resumed download can be identified later.
             atomic_write_json(
                 &metadata_path,
-                &Metadata::build(model, &version, file, &saved_filename),
+                &Metadata::build(model, version, file, &saved_filename),
             )?;
         }
         download_file(client, &url, &model_path, expected, on_event)?;
     }
 
-    let metadata = Metadata::build(model, &version, file, &saved_filename);
+    let metadata = Metadata::build(model, version, file, &saved_filename);
     atomic_write_json(&metadata_path, &metadata)?;
     atomic_write_text(&append_to_name(&stem, ".txt"), &metadata.describe())?;
     on_event(Event::Saved {
@@ -470,49 +443,6 @@ pub fn save_item(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn version(files: Value) -> ModelVersion {
-        serde_json::from_value(json!({ "id": 2, "modelId": 1, "files": files })).unwrap()
-    }
-
-    #[test]
-    fn prefers_primary_safetensors() {
-        let v = version(json!([
-            { "id": 1, "name": "a.ckpt", "type": "Model", "primary": true },
-            { "id": 2, "name": "b.safetensors", "type": "Model" },
-            { "id": 3, "name": "c.safetensors", "type": "Pruned Model", "primary": true },
-            { "id": 4, "name": "d.safetensors", "type": "Training Data" },
-        ]));
-        assert_eq!(
-            choose_file(&v, &Selectors::new(), Some("LORA")).unwrap().id,
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn selectors_filter_by_metadata_and_url() {
-        let v = version(json!([
-            { "id": 1, "name": "a.safetensors", "type": "Model", "metadata": { "fp": "fp16" } },
-            { "id": 2, "name": "b.safetensors", "type": "Model",
-              "downloadUrl": "https://civitai.com/api/download/models/2?fp=fp32" },
-            { "id": 3, "name": "neg.pt", "type": "Negative" },
-        ]));
-        let sel = |k: &str, v: &str| Selectors::from([(k.to_owned(), v.to_owned())]);
-        assert_eq!(
-            choose_file(&v, &sel("fp", "FP32"), Some("Checkpoint"))
-                .unwrap()
-                .id,
-            Some(2)
-        );
-        assert_eq!(
-            choose_file(&v, &sel("fileId", "3"), Some("Checkpoint"))
-                .unwrap()
-                .id,
-            Some(3)
-        );
-        assert!(choose_file(&v, &sel("fp", "bf16"), Some("Checkpoint")).is_err());
-    }
 
     #[test]
     fn rewrites_file_id() {

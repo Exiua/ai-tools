@@ -9,12 +9,14 @@ pub mod html;
 pub mod lookup;
 pub mod metadata;
 pub mod parsing;
+pub mod selection;
 pub mod storage;
 pub mod utils;
 
 pub use api::{CivitaiClient, Model, ModelFile, ModelVersion, VersionSummary};
-pub use downloader::{Event, save_item};
+pub use downloader::{Event, FileOutcome, save_version};
 pub use error::{Error, Result};
 pub use lookup::lookup;
 pub use metadata::Metadata;
 pub use parsing::{InputKind, ParsedInput, Selectors, parse_input};
+pub use selection::{DownloadRequest, FileRole, PlannedFile, plan_files, precision_of};

@@ -21,7 +21,8 @@ use crate::selection::{
     DownloadRequest, EMBEDDING_TYPES, FileRole, PlannedFile, is_embedding_file_type, plan_files,
 };
 use crate::storage::{
-    destination_directory, destination_stem, directory_bucket_for_file, normalized_model_type,
+    descriptive_stem, destination_directory, destination_stem, directory_bucket_for_file,
+    normalized_model_type, versioned_stem,
 };
 use crate::utils::{
     append_to_name, atomic_write_json, atomic_write_text, dotted_extension, sha256_matches,
@@ -392,6 +393,93 @@ fn lock_destination(root: &Path, path: &Path, on_event: &mut dyn FnMut(Event<'_>
     Ok(lock)
 }
 
+/// Whether a candidate destination is free, already holds this file, or belongs to another.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    Free,
+    Ours,
+    Taken,
+}
+
+fn claim_state(
+    model_path: &Path,
+    metadata_path: &Path,
+    version_id: u64,
+    file: &ModelFile,
+) -> Result<Claim> {
+    if metadata_path.exists() {
+        let ours = read_metadata(metadata_path).is_ok_and(|previous| {
+            previous.model_version_id == Some(version_id) && previous.file_id == file.id
+        });
+        return Ok(if ours { Claim::Ours } else { Claim::Taken });
+    }
+    if model_path.exists() {
+        // Adopt an unclaimed file only if it is verifiably this one.
+        return Ok(match file.sha256() {
+            Some(expected) if sha256_matches(model_path, expected)? => Claim::Ours,
+            _ => Claim::Taken,
+        });
+    }
+    if append_to_name(model_path, ".part").exists() {
+        // Downloads claim their name before starting, so an unclaimed partial is someone else's.
+        return Ok(Claim::Taken);
+    }
+    Ok(Claim::Free)
+}
+
+/// Pick and lock the destination stem for a non-embedding file.
+///
+/// Prefers a descriptive name (Civitai's filename, or the model title when that is generic),
+/// falling back to `<name>__v<version>__f<file>` when another file already uses it. A file saved
+/// earlier under the older always-suffixed name keeps that name, so it isn't downloaded twice.
+#[allow(clippy::too_many_arguments)]
+fn claim_stem(
+    root: &Path,
+    directory: &Path,
+    model: &Model,
+    version: &ModelVersion,
+    file: &ModelFile,
+    by_file_id: bool,
+    suffix: &str,
+    on_event: &mut dyn FnMut(Event<'_>),
+) -> Result<(PathBuf, File)> {
+    let name = file.name.as_deref().ok_or(Error::MissingField("name"))?;
+    let file_type = file.file_type();
+    let component =
+        (!MAIN_FILE_TYPES.contains(&file_type.to_lowercase().as_str())).then_some(file_type);
+    let readable = descriptive_stem(
+        name,
+        model.name.as_deref(),
+        version.name.as_deref(),
+        component,
+    )?;
+
+    let legacy = destination_stem(directory, name, version.id, file.id.filter(|_| by_file_id))?;
+    let legacy_model = append_to_name(&legacy, suffix);
+    if legacy_model.exists() || append_to_name(&legacy_model, ".part").exists() {
+        let lock = lock_destination(root, &legacy_model, on_event)?;
+        let legacy_metadata = append_to_name(&legacy, ".civitai.json");
+        if !legacy_metadata.exists()
+            || claim_state(&legacy_model, &legacy_metadata, version.id, file)? == Claim::Ours
+        {
+            return Ok((legacy, lock));
+        }
+    }
+
+    let preferred = directory.join(&readable);
+    let preferred_model = append_to_name(&preferred, suffix);
+    let lock = lock_destination(root, &preferred_model, on_event)?;
+    let metadata_path = append_to_name(&preferred, ".civitai.json");
+    if claim_state(&preferred_model, &metadata_path, version.id, file)? != Claim::Taken {
+        return Ok((preferred, lock));
+    }
+    drop(lock);
+
+    let fallback = directory.join(versioned_stem(&readable, version.id, file.id));
+    let lock = lock_destination(root, &append_to_name(&fallback, suffix), on_event)?;
+    Ok((fallback, lock))
+}
+
 /// Download one file of a version and write its sidecars, filling in `outcome`'s path and URL
 /// as they become known.
 #[allow(clippy::too_many_arguments)]
@@ -418,16 +506,21 @@ fn save_file(
     };
     let directory = destination_directory(root, &bucket, version.base_model.as_deref())?;
 
-    let (model_path, stem) = if is_embedding {
+    // Embeddings keep Civitai's filename exactly, since prompts refer to them by it.
+    let (model_path, stem, _lock) = if is_embedding {
         let filename = validated_embedding_filename(file)?;
         let stem = Path::new(filename).file_stem().unwrap_or(filename.as_ref());
-        (directory.join(filename), directory.join(stem))
+        let model_path = directory.join(filename);
+        outcome.path = Some(model_path.clone());
+        let lock = lock_destination(root, &model_path, on_event)?;
+        (model_path, directory.join(stem), lock)
     } else {
         let name = file.name.as_deref().ok_or(Error::MissingField("name"))?;
-        let file_id = if by_file_id { file.id } else { None };
-        let stem = destination_stem(&directory, name, version_id, file_id)?;
         let suffix = dotted_extension(name).unwrap_or_else(|| ".bin".to_owned());
-        (append_to_name(&stem, suffix), stem)
+        let (stem, lock) = claim_stem(
+            root, &directory, model, version, file, by_file_id, &suffix, on_event,
+        )?;
+        (append_to_name(&stem, &suffix), stem, lock)
     };
     let saved_filename = model_path
         .file_name()
@@ -435,7 +528,6 @@ fn save_file(
         .to_string_lossy()
         .into_owned();
     outcome.path = Some(model_path.clone());
-    let _lock = lock_destination(root, &model_path, on_event)?;
     let metadata_path = append_to_name(&stem, ".civitai.json");
     let expected = file.sha256();
 
@@ -489,7 +581,7 @@ fn save_file(
             _ => url.to_owned(),
         };
         outcome.url = Some(url.clone());
-        if is_embedding && !metadata_path.exists() {
+        if !metadata_path.exists() {
             // Claim the filename up front so a resumed download can be identified later.
             atomic_write_json(
                 &metadata_path,

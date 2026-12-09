@@ -50,3 +50,22 @@ Main files are routed into ComfyUI folders by model type (`loras/<base model>/`,
 `embeddings/...`, etc.); other files by file type (`diffusion_models/`, `vae/`, `text_encoders/`,
 `clip_vision/`, ...). Every downloaded file gets a `.civitai.json` metadata file and a
 human-readable `.txt` summary next to it.
+
+### Failed downloads
+
+Failures are recorded in the SQLite database `<root>/civitai.db` (table `failed_downloads`): the input and options used, the version and
+file, the download URL, the destination path, the error, and how many times it has failed in a row.
+Partial downloads are kept as `.part` files and resumed on retry. Entries are removed once they
+succeed.
+
+```bash
+civitai failed              # inspect recorded failures
+civitai retry               # retry all of them with their original options
+civitai retry 3216500       # retry only failures of these version IDs
+civitai failed --clear      # forget them
+```
+
+Several `civitai` processes can safely share a root: SQLite serializes updates to the failure log,
+and each destination file is locked while it is saved, so a process that wants a file another one
+is downloading waits, then finds it complete. The lock files in `<root>/.civitai-locks/` are safe
+to ignore.

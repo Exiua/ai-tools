@@ -8,8 +8,9 @@ use anyhow::{Context, Result};
 use civitai_core::constants::DEFAULT_ROOT;
 use civitai_core::utils::is_all_digits;
 use civitai_core::{
-    CivitaiClient, DownloadRequest, Event, FileOutcome, FileRole, InputKind, Model, ModelFile,
-    PlannedFile, lookup, parse_input, precision_of, save_version,
+    CivitaiClient, DownloadOptions, DownloadRequest, Event, FailedDownload, FailureLog,
+    FileOutcome, FileRole, InputKind, Model, ModelFile, PlannedFile, Resolved, Selectors, lookup,
+    parse_input, precision_of, save_version,
 };
 use clap::{Parser, Subcommand};
 
@@ -70,6 +71,21 @@ enum Command {
         /// Version ID, version URL, or API download URL
         version: String,
     },
+    /// Show failed downloads recorded in <root>/civitai.db
+    Failed {
+        /// Forget all recorded failures
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Retry failed downloads recorded in <root>/civitai.db
+    Retry {
+        /// Only retry failures of these version IDs
+        versions: Vec<u64>,
+
+        /// Show which files would be downloaded without downloading anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Look up saved metadata offline
     Info { query: String },
     /// List versions by model-page URL or model ID
@@ -90,18 +106,22 @@ fn main() -> Result<ExitCode> {
             dry_run,
         } => {
             let client = connect()?;
-            let options = DownloadRequest {
+            let options = DownloadOptions {
+                all_versions: *all_versions,
                 file_ids: files.clone(),
                 components: *components,
                 precision: fp.clone(),
-                dry_run: *dry_run,
-                ..Default::default()
             };
-            let mut failed = false;
+            let mut downloader = Downloader::new(&client, &cli.root, *dry_run);
             for raw in inputs {
-                failed |= report(download(&client, &cli.root, raw, *all_versions, &options));
+                downloader.input(raw, &options);
             }
-            failed
+            downloader.finish()
+        }
+        Command::Failed { clear } => report(failed(&cli.root, *clear)),
+        Command::Retry { versions, dry_run } => {
+            let client = connect()?;
+            report(retry(&client, &cli.root, versions, *dry_run))
         }
         Command::Files { version } => {
             let client = connect()?;
@@ -229,68 +249,291 @@ fn list_files(client: &CivitaiClient, raw: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn download(
-    client: &CivitaiClient,
-    root: &Path,
-    raw: &str,
-    all_versions: bool,
-    options: &DownloadRequest,
-) -> Result<bool> {
-    let parsed = parse_input(raw)?;
-    let mut progress = ProgressPrinter::default();
-
-    if parsed.kind == InputKind::Version {
-        let request = DownloadRequest {
-            selectors: parsed.selectors,
-            ..options.clone()
-        };
-        let outcomes = save_version(client, root, parsed.identifier, None, &request, &mut |e| {
-            progress.handle(e)
-        })?;
-        return Ok(report_outcomes(None, outcomes));
-    }
-
-    let model = client.get_model(parsed.identifier)?;
-    if !all_versions {
-        print_versions(&model);
-        eprintln!("Select a version ID above, or use --all-versions.");
-        return Ok(true);
-    }
-
-    let mut failed = false;
-    for entry in &model.model_versions {
-        let result = save_version(client, root, entry.id, Some(&model), options, &mut |e| {
-            progress.handle(e)
-        });
-        failed |= match result {
-            Ok(outcomes) => report_outcomes(Some(entry.id), outcomes),
-            Err(err) => {
-                eprintln!(
-                    "Version {} failed: {:#}",
-                    entry.id,
-                    anyhow::Error::from(err)
-                );
-                true
-            }
-        };
-    }
-    Ok(failed)
+/// Runs downloads, printing errors and recording them in the failure log (unless dry-running).
+struct Downloader<'a> {
+    client: &'a CivitaiClient,
+    root: &'a Path,
+    log: FailureLog,
+    dry_run: bool,
+    progress: ProgressPrinter,
+    /// Failures recorded during this run.
+    recorded: usize,
+    failed: bool,
 }
 
-/// Print per-file failures. Returns whether any file failed.
-fn report_outcomes(version_id: Option<u64>, outcomes: Vec<FileOutcome>) -> bool {
-    let mut failed = false;
-    for outcome in outcomes {
-        if let Err(err) = outcome.result {
-            let version = version_id
-                .map(|id| format!("Version {id}, "))
-                .unwrap_or_default();
-            let name = outcome.file_name.as_deref().unwrap_or("file");
-            eprintln!("Error: {version}{name}: {:#}", anyhow::Error::from(err));
-            failed = true;
+impl<'a> Downloader<'a> {
+    fn new(client: &'a CivitaiClient, root: &'a Path, dry_run: bool) -> Self {
+        Self {
+            client,
+            root,
+            log: FailureLog::new(root),
+            dry_run,
+            progress: ProgressPrinter::default(),
+            recorded: 0,
+            failed: false,
         }
     }
-    failed
+
+    /// Download everything `raw` refers to.
+    fn input(&mut self, raw: &str, options: &DownloadOptions) {
+        let parsed = match parse_input(raw) {
+            Ok(parsed) => parsed,
+            Err(err) => return self.input_failed(raw, options, err.into()),
+        };
+        if parsed.kind == InputKind::Version {
+            self.resolve(Resolved::Input(raw));
+            let request = request_for(options, parsed.selectors, Vec::new(), self.dry_run);
+            return self.version(raw, options, parsed.identifier, None, &request);
+        }
+
+        let model = match self.client.get_model(parsed.identifier) {
+            Ok(model) => model,
+            Err(err) => return self.input_failed(raw, options, err.into()),
+        };
+        self.resolve(Resolved::Input(raw));
+        if !options.all_versions {
+            print_versions(&model);
+            eprintln!("Select a version ID above, or use --all-versions.");
+            self.failed = true;
+            return;
+        }
+        let request = request_for(options, Selectors::new(), Vec::new(), self.dry_run);
+        for entry in &model.model_versions {
+            self.version(raw, options, entry.id, Some(&model), &request);
+        }
+    }
+
+    /// Download the files `request` selects from one version.
+    fn version(
+        &mut self,
+        raw: &str,
+        options: &DownloadOptions,
+        version_id: u64,
+        model: Option<&Model>,
+        request: &DownloadRequest,
+    ) {
+        let progress = &mut self.progress;
+        let result = save_version(
+            self.client,
+            self.root,
+            version_id,
+            model,
+            request,
+            &mut |e| progress.handle(e),
+        );
+        let outcomes = match result {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                let error = format!("{:#}", anyhow::Error::from(err));
+                eprintln!("Error: Version {version_id}: {error}");
+                return self.record(FailedDownload {
+                    version_id: Some(version_id),
+                    ..FailedDownload::new(raw, options, error)
+                });
+            }
+        };
+        self.resolve(Resolved::Version(version_id));
+        for outcome in outcomes {
+            self.file(raw, options, version_id, outcome);
+        }
+    }
+
+    fn file(
+        &mut self,
+        raw: &str,
+        options: &DownloadOptions,
+        version_id: u64,
+        outcome: FileOutcome,
+    ) {
+        let err = match outcome.result {
+            Ok(()) => {
+                if let Some(file_id) = outcome.file_id {
+                    self.resolve(Resolved::File {
+                        version_id,
+                        file_id,
+                    });
+                }
+                return;
+            }
+            Err(err) => err,
+        };
+        let error = format!("{:#}", anyhow::Error::from(err));
+        let name = outcome.file_name.as_deref().unwrap_or("file");
+        eprintln!("Error: Version {version_id}, {name}: {error}");
+        self.record(FailedDownload {
+            version_id: Some(version_id),
+            file_id: outcome.file_id,
+            file_name: outcome.file_name,
+            url: outcome.url,
+            path: outcome.path,
+            ..FailedDownload::new(raw, options, error)
+        });
+    }
+
+    fn input_failed(&mut self, raw: &str, options: &DownloadOptions, err: anyhow::Error) {
+        let error = format!("{err:#}");
+        eprintln!("Error: {raw}: {error}");
+        self.record(FailedDownload::new(raw, options, error));
+    }
+
+    fn record(&mut self, failure: FailedDownload) {
+        self.failed = true;
+        if self.dry_run {
+            return;
+        }
+        match self.log.record(failure) {
+            Ok(()) => self.recorded += 1,
+            Err(err) => eprintln!(
+                "Warning: could not record failure in {}: {err}",
+                self.log.path().display()
+            ),
+        }
+    }
+
+    fn resolve(&self, resolved: Resolved<'_>) {
+        if self.dry_run {
+            return;
+        }
+        if let Err(err) = self.log.resolve(resolved) {
+            eprintln!(
+                "Warning: could not update {}: {err}",
+                self.log.path().display()
+            );
+        }
+    }
+
+    /// Print where failures were recorded. Returns whether anything failed.
+    fn finish(self) -> bool {
+        if self.recorded > 0 {
+            eprintln!(
+                "\n{} failure(s) recorded in {}. Inspect with `civitai failed`; retry with `civitai retry`.",
+                self.recorded,
+                self.log.path().display()
+            );
+        }
+        self.failed
+    }
+}
+
+fn request_for(
+    options: &DownloadOptions,
+    selectors: Selectors,
+    only_file_ids: Vec<u64>,
+    dry_run: bool,
+) -> DownloadRequest {
+    DownloadRequest {
+        selectors,
+        file_ids: options.file_ids.clone(),
+        components: options.components,
+        precision: options.precision.clone(),
+        dry_run,
+        only_file_ids,
+    }
+}
+
+fn failed(root: &Path, clear: bool) -> Result<bool> {
+    let log = FailureLog::new(root);
+    if clear {
+        log.clear()?;
+        println!("Cleared {}.", log.path().display());
+        return Ok(false);
+    }
+    let entries = log.load()?;
+    if entries.is_empty() {
+        println!("No failed downloads recorded.");
+        return Ok(false);
+    }
+    for entry in &entries {
+        let target = match (entry.version_id, entry.file_id) {
+            (Some(version), Some(file)) => format!("Version {version}, file {file}"),
+            (Some(version), None) => format!("Version {version}"),
+            (None, _) => "Input".to_owned(),
+        };
+        let name = entry
+            .file_name
+            .as_deref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        println!(
+            "\n{target}{name}: failed {}x, last at {}",
+            entry.failures, entry.failed_at
+        );
+        println!("  input:   {}", entry.input);
+        println!("  error:   {}", entry.error);
+        if let Some(url) = &entry.url {
+            println!("  url:     {url}");
+        }
+        if let Some(path) = &entry.path {
+            println!("  path:    {}", path.display());
+        }
+        if let Some(part) = entry.partial_file() {
+            let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "  partial: {} ({:.1} MiB, resumed on retry)",
+                part.display(),
+                size as f64 / MIB
+            );
+        }
+    }
+    println!(
+        "\n{} failure(s) in {}. Retry with `civitai retry [VERSION_ID...]`.",
+        entries.len(),
+        log.path().display()
+    );
+    Ok(false)
+}
+
+/// Retry recorded failures with the options they originally ran with. Failed files of a
+/// version are retried together; failed inputs are re-run from scratch.
+fn retry(client: &CivitaiClient, root: &Path, versions: &[u64], dry_run: bool) -> Result<bool> {
+    let entries: Vec<FailedDownload> = FailureLog::new(root)
+        .load()?
+        .into_iter()
+        .filter(|e| versions.is_empty() || e.version_id.is_some_and(|v| versions.contains(&v)))
+        .collect();
+    if entries.is_empty() {
+        println!("Nothing to retry.");
+        return Ok(false);
+    }
+
+    // One group per (input, options, version), with the file IDs to retry; `None` retries the
+    // whole version or input.
+    let mut groups: Vec<(&FailedDownload, Option<Vec<u64>>)> = Vec::new();
+    for entry in &entries {
+        let group = groups.iter_mut().find(|(g, _)| {
+            g.input == entry.input && g.options == entry.options && g.version_id == entry.version_id
+        });
+        match (group, entry.file_id) {
+            (Some((_, Some(ids))), Some(id)) => ids.push(id),
+            (Some((_, ids)), None) => *ids = None,
+            (Some((_, None)), Some(_)) => {}
+            (None, id) => groups.push((entry, id.map(|id| vec![id]))),
+        }
+    }
+
+    let mut downloader = Downloader::new(client, root, dry_run);
+    for (entry, file_ids) in groups {
+        let Some(version_id) = entry.version_id else {
+            println!("\nRetrying {}", entry.input);
+            downloader.input(&entry.input, &entry.options);
+            continue;
+        };
+        println!("\nRetrying version {version_id} (from {})", entry.input);
+        // URL selectors only apply when the input itself named this version.
+        let selectors = parse_input(&entry.input)
+            .ok()
+            .filter(|p| p.kind == InputKind::Version && p.identifier == version_id)
+            .map(|p| p.selectors)
+            .unwrap_or_default();
+        let request = request_for(
+            &entry.options,
+            selectors,
+            file_ids.unwrap_or_default(),
+            dry_run,
+        );
+        downloader.version(&entry.input, &entry.options, version_id, None, &request);
+    }
+    Ok(downloader.finish())
 }
 
 fn format_size(file: &ModelFile) -> String {
@@ -384,6 +627,10 @@ impl ProgressPrinter {
                 file.file_type(),
                 version.base_model.as_deref().unwrap_or("Unknown"),
                 path.display(),
+            ),
+            Event::WaitingForLock { path } => println!(
+                "\nWaiting for another civitai process to release the lock for {}...",
+                path.display()
             ),
             Event::AlreadyExists => println!("File already exists; refreshing metadata."),
             Event::Progress { downloaded, total } => {

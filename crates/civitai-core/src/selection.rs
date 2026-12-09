@@ -41,6 +41,9 @@ pub struct DownloadRequest {
     pub precision: Option<String>,
     /// Plan only; download nothing.
     pub dry_run: bool,
+    /// If non-empty, plan as usual but only download these file IDs (for retrying failures
+    /// without changing how the files are named).
+    pub only_file_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

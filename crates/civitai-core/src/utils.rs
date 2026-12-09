@@ -44,9 +44,13 @@ pub fn dotted_extension(name: &str) -> Option<String> {
 }
 
 pub fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
-    let tmp = append_to_name(path, ".tmp");
+    // Per-process temp name, so concurrent writers never clobber each other's temp file.
+    let tmp = append_to_name(path, format!(".{}.tmp", std::process::id()));
     fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

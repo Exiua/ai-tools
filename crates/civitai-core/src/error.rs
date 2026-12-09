@@ -14,6 +14,9 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
 

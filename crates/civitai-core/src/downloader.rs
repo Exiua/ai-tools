@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -9,6 +9,7 @@ use regex::Regex;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, RANGE,
 };
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::api::{CivitaiClient, Model, ModelFile, ModelVersion};
@@ -28,6 +29,8 @@ use crate::utils::{
 
 const MAX_ATTEMPTS: u32 = 3;
 const CHUNK_SIZE: usize = 1024 * 1024;
+/// Directory under the root holding the destination lock files.
+const LOCK_DIR: &str = ".civitai-locks";
 
 static CONTENT_RANGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^bytes (\d+)-(\d+)/(\d+|\*)$").unwrap());
@@ -46,6 +49,10 @@ pub enum Event<'a> {
         model: &'a Model,
         version: &'a ModelVersion,
         file: &'a ModelFile,
+        path: &'a Path,
+    },
+    /// Another process is saving a file that shares `path`'s lock; waiting for it to finish.
+    WaitingForLock {
         path: &'a Path,
     },
     /// The model file is already present (and verified, if a hash is known).
@@ -272,7 +279,11 @@ fn validated_embedding_filename(file: &ModelFile) -> Result<&str> {
 pub struct FileOutcome {
     pub file_id: Option<u64>,
     pub file_name: Option<String>,
-    pub result: Result<PathBuf>,
+    /// Where the file is (or was being) saved, once known.
+    pub path: Option<PathBuf>,
+    /// The download URL, if a download was attempted.
+    pub url: Option<String>,
+    pub result: Result<()>,
 }
 
 /// Download the files of one model version selected by `request` into `root`, writing
@@ -298,7 +309,24 @@ pub fn save_version(
             &fetched
         }
     };
-    let plan = plan_files(&version, model.model_type.as_deref(), request)?;
+    let mut plan = plan_files(&version, model.model_type.as_deref(), request)?;
+    if !request.only_file_ids.is_empty() {
+        if let Some(&file_id) = request
+            .only_file_ids
+            .iter()
+            .find(|&&id| !plan.iter().any(|p| p.file.id == Some(id)))
+        {
+            return Err(Error::FileNotInVersion {
+                file_id,
+                version_id,
+            });
+        }
+        plan.retain(|p| {
+            p.file
+                .id
+                .is_some_and(|id| request.only_file_ids.contains(&id))
+        });
+    }
     on_event(Event::Plan {
         version: &version,
         files: &plan,
@@ -313,24 +341,60 @@ pub fn save_version(
         .map(|planned| {
             // Anything other than the default pick is named and fetched by its file ID.
             let by_file_id = planned.role != FileRole::Main || !request.selectors.is_empty();
-            FileOutcome {
+            let mut outcome = FileOutcome {
                 file_id: planned.file.id,
                 file_name: planned.file.name.clone(),
-                result: save_file(
-                    client,
-                    root,
-                    model,
-                    &version,
-                    planned.file,
-                    by_file_id,
-                    on_event,
-                ),
-            }
+                path: None,
+                url: None,
+                result: Ok(()),
+            };
+            outcome.result = save_file(
+                client,
+                root,
+                model,
+                &version,
+                planned.file,
+                by_file_id,
+                &mut outcome,
+                on_event,
+            );
+            outcome
         })
         .collect())
 }
 
-/// Download one file of a version and write its sidecars. Returns the saved file's path.
+/// Take the exclusive lock guarding `path` (its `.part` file and sidecars), so concurrent
+/// processes never write the same destination. Waits if another process holds it.
+///
+/// Destinations hash into 256 lock files, so the lock directory stays bounded; two unrelated
+/// files rarely share a lock, and when they do one download merely waits for the other.
+fn lock_destination(root: &Path, path: &Path, on_event: &mut dyn FnMut(Event<'_>)) -> Result<File> {
+    let directory = root.join(LOCK_DIR);
+    fs::create_dir_all(&directory)?;
+    let key = path.strip_prefix(root).unwrap_or(path);
+    let digest = Sha256::digest(key.to_string_lossy().as_bytes());
+    let lock_path = directory.join(format!("{:02x}.lock", digest[0]));
+    // Lock files are never deleted: removing one while another process waits on it would let
+    // a third process lock a fresh file at the same path.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            on_event(Event::WaitingForLock { path });
+            lock.lock()?;
+        }
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    Ok(lock)
+}
+
+/// Download one file of a version and write its sidecars, filling in `outcome`'s path and URL
+/// as they become known.
+#[allow(clippy::too_many_arguments)]
 fn save_file(
     client: &CivitaiClient,
     root: &Path,
@@ -338,8 +402,9 @@ fn save_file(
     version: &ModelVersion,
     file: &ModelFile,
     by_file_id: bool,
+    outcome: &mut FileOutcome,
     on_event: &mut dyn FnMut(Event<'_>),
-) -> Result<PathBuf> {
+) -> Result<()> {
     let version_id = version.id;
     let file_type = file.file_type().to_lowercase();
     let embedding_model =
@@ -369,6 +434,8 @@ fn save_file(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    outcome.path = Some(model_path.clone());
+    let _lock = lock_destination(root, &model_path, on_event)?;
     let metadata_path = append_to_name(&stem, ".civitai.json");
     let expected = file.sha256();
 
@@ -421,6 +488,7 @@ fn save_file(
             Some(file_id) if by_file_id && file_id != 0 => with_file_id(url, file_id)?,
             _ => url.to_owned(),
         };
+        outcome.url = Some(url.clone());
         if is_embedding && !metadata_path.exists() {
             // Claim the filename up front so a resumed download can be identified later.
             atomic_write_json(
@@ -437,7 +505,7 @@ fn save_file(
     on_event(Event::Saved {
         metadata: &metadata,
     });
-    Ok(model_path)
+    Ok(())
 }
 
 #[cfg(test)]
